@@ -12,6 +12,13 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("HybridBuild Launcher")]
+[assembly: AssemblyDescription("Hardware-aware launcher for HybridBuild")]
+[assembly: AssemblyProduct("HybridBuild")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
 namespace GTA6VictoryLauncher
 {
@@ -20,15 +27,43 @@ namespace GTA6VictoryLauncher
         [STAThread]
         private static void Main(string[] args)
         {
-            if (args != null && args.Length > 0 && args[0] == "--print-hw")
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (s, e) => ReportCrash(e.Exception);
+            AppDomain.CurrentDomain.UnhandledException += (s, e) => ReportCrash(e.ExceptionObject as Exception);
+
+            try
             {
-                var hw = HardwareProfile.Detect();
-                File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "hw-detect.txt"), hw.Describe());
-                return;
+                if (args != null && args.Length > 0 && args[0] == "--print-hw")
+                {
+                    var hw = HardwareProfile.Detect();
+                    File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "hw-detect.txt"), hw.Describe());
+                    return;
+                }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new Ps5LauncherForm());
             }
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new Ps5LauncherForm());
+            catch (Exception ex)
+            {
+                ReportCrash(ex);
+            }
+        }
+
+        private static void ReportCrash(Exception ex)
+        {
+            string msg = ex != null ? ex.ToString() : "Unknown fatal error";
+            try
+            {
+                string log = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "launcher-crash.log");
+                File.WriteAllText(log, DateTime.Now.ToString("u") + "\r\n" + msg + "\r\n");
+            }
+            catch { }
+            try
+            {
+                MessageBox.Show("HybridBuild Launcher encountered an error:\n\n" + (ex != null ? ex.Message : msg)
+                    + "\n\nDetails saved to launcher-crash.log", "HybridBuild Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            catch { }
         }
     }
 
@@ -54,6 +89,18 @@ namespace GTA6VictoryLauncher
         public int ThinThreads { get { return Math.Max(2, Math.Min(8, CpuThreads / 2)); } }
         public int UnderThreads { get { return Math.Max(2, Math.Min(6, CpuThreads / 3)); } }
         public int LandThreads { get { return Math.Max(2, Math.Min(6, CpuThreads / 3)); } }
+
+        public string ShortGpuTag()
+        {
+            string g = (GpuName ?? "GPU")
+                .Replace("NVIDIA GeForce ", "")
+                .Replace("AMD Radeon ", "")
+                .Replace("Intel(R) ", "")
+                .Replace(" Laptop GPU", "")
+                .Trim();
+            if (g.Length > 18) g = g.Substring(0, 18).Trim();
+            return g.ToUpperInvariant();
+        }
 
         public string ShortSummary()
         {
@@ -85,29 +132,30 @@ namespace GTA6VictoryLauncher
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
-        [DllImport("dxgi.dll")]
-        private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct DXGI_ADAPTER_DESC1
+        private static long ReadVramMb(RegistryKey k)
         {
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
-            public string Description;
-            public uint VendorId;
-            public uint DeviceId;
-            public uint SubSysId;
-            public uint Revision;
-            public UIntPtr DedicatedVideoMemory;
-            public UIntPtr DedicatedSystemMemory;
-            public UIntPtr SharedSystemMemory;
-            public ulong AdapterLuid;
-            public uint Flags;
+            object qw = k.GetValue("HardwareInformation.qwMemorySize");
+            if (qw is long) return ((long)qw) >> 20;
+            if (qw is ulong) return (long)(((ulong)qw) >> 20);
+            if (qw is byte[] && ((byte[])qw).Length >= 8)
+                return (long)(BitConverter.ToUInt64((byte[])qw, 0) >> 20);
+
+            object dw = k.GetValue("HardwareInformation.MemorySize");
+            if (dw is int) return ((uint)(int)dw) >> 20;
+            if (dw is uint) return ((uint)dw) >> 20;
+            if (dw is byte[] && ((byte[])dw).Length >= 4)
+                return (long)(BitConverter.ToUInt32((byte[])dw, 0) >> 20);
+            return 0;
         }
 
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int EnumAdapters1Fn(IntPtr factory, uint index, out IntPtr adapter);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int GetDesc1Fn(IntPtr adapter, out DXGI_ADAPTER_DESC1 desc);
+        private static uint ParseVendorId(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return 0;
+            var m = Regex.Match(id, @"VEN_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
+            if (!m.Success) return 0;
+            uint v;
+            return uint.TryParse(m.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out v) ? v : 0;
+        }
 
         public static HardwareProfile Detect()
         {
@@ -122,49 +170,42 @@ namespace GTA6VictoryLauncher
             }
             catch { }
 
-            IntPtr factory = IntPtr.Zero;
             try
             {
-                // IID_IDXGIFactory1 = 770aae78-f26f-4dba-a829-253c83d1b387
-                Guid iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
-                if (CreateDXGIFactory1(ref iid, out factory) == 0 && factory != IntPtr.Zero)
+                const string dispKey = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+                using (var root = Registry.LocalMachine.OpenSubKey(dispKey))
                 {
-                    IntPtr vtbl = Marshal.ReadIntPtr(factory);
-                    // IDXGIFactory1::EnumAdapters1 is vtable slot 12
-                    var enumFn = (EnumAdapters1Fn)Marshal.GetDelegateForFunctionPointer(
-                        Marshal.ReadIntPtr(vtbl, 12 * IntPtr.Size), typeof(EnumAdapters1Fn));
-
-                    long bestVram = -1;
-                    for (uint i = 0; i < 16; i++)
+                    if (root != null)
                     {
-                        IntPtr adapter;
-                        if (enumFn(factory, i, out adapter) != 0 || adapter == IntPtr.Zero) break;
-                        try
+                        long bestVram = -1;
+                        foreach (string sub in root.GetSubKeyNames())
                         {
-                            IntPtr aVtbl = Marshal.ReadIntPtr(adapter);
-                            // IDXGIAdapter1::GetDesc1 is vtable slot 10
-                            var descFn = (GetDesc1Fn)Marshal.GetDelegateForFunctionPointer(
-                                Marshal.ReadIntPtr(aVtbl, 10 * IntPtr.Size), typeof(GetDesc1Fn));
-                            DXGI_ADAPTER_DESC1 d;
-                            if (descFn(adapter, out d) == 0)
+                            if (sub.Length != 4 || !char.IsDigit(sub[0])) continue;
+                            try
                             {
-                                bool software = (d.Flags & 2u) != 0;
-                                long mb = (long)(d.DedicatedVideoMemory.ToUInt64() >> 20);
-                                if (!software && mb > bestVram)
+                                using (var k = root.OpenSubKey(sub))
                                 {
-                                    bestVram = mb;
-                                    hw.GpuName = (d.Description ?? "GPU").Trim();
-                                    hw.VendorId = d.VendorId;
-                                    hw.VramMb = mb > 0 ? mb : 4096;
+                                    if (k == null) continue;
+                                    string name = (k.GetValue("DriverDesc") as string ?? "").Trim();
+                                    if (string.IsNullOrEmpty(name)) continue;
+                                    if (name.IndexOf("Basic Display", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                                    long mb = ReadVramMb(k);
+                                    uint ven = ParseVendorId(k.GetValue("MatchingDeviceId") as string);
+                                    if (mb > bestVram || (bestVram <= 0 && (ven == 0x10DE || ven == 0x1002)))
+                                    {
+                                        bestVram = mb;
+                                        hw.GpuName = name;
+                                        hw.VendorId = ven;
+                                        hw.VramMb = mb > 0 ? mb : 4096;
+                                    }
                                 }
                             }
+                            catch { }
                         }
-                        finally { Marshal.Release(adapter); }
                     }
                 }
             }
             catch { }
-            finally { if (factory != IntPtr.Zero) Marshal.Release(factory); }
 
             return hw;
         }
@@ -282,9 +323,12 @@ namespace GTA6VictoryLauncher
                     }
                     if (!string.IsNullOrEmpty(Glyph))
                     {
-                        TextRenderer.DrawText(g, Glyph, new Font("Segoe UI Symbol", 18f),
-                            new Rectangle(inner.X, inner.Y + 6, inner.Width, inner.Height - 24),
-                            Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                        using (var gf = new Font("Segoe UI Symbol", 18f))
+                        {
+                            TextRenderer.DrawText(g, Glyph, gf,
+                                new Rectangle(inner.X, inner.Y + 6, inner.Width, inner.Height - 24),
+                                Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                        }
                     }
                     if (!string.IsNullOrEmpty(Text))
                     {
@@ -642,11 +686,15 @@ namespace GTA6VictoryLauncher
 
         private void LoadArtwork()
         {
-            var asm = Assembly.GetExecutingAssembly();
-            using (var s = asm.GetManifestResourceStream("bg.png"))
-                if (s != null) bgImage = Image.FromStream(s);
-            using (var s = asm.GetManifestResourceStream("logo.png"))
-                if (s != null) logoImage = Image.FromStream(s);
+            try
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                using (var s = asm.GetManifestResourceStream("bg.png"))
+                    if (s != null) using (var tmp = Image.FromStream(s)) bgImage = new Bitmap(tmp);
+                using (var s = asm.GetManifestResourceStream("logo.png"))
+                    if (s != null) using (var tmp = Image.FromStream(s)) logoImage = new Bitmap(tmp);
+            }
+            catch { }
         }
 
         private void DragWindow(object sender, MouseEventArgs e)
@@ -685,10 +733,10 @@ namespace GTA6VictoryLauncher
                 Color.FromArgb(145, 6, 8, 16), Color.FromArgb(0, 6, 8, 16), LinearGradientMode.Horizontal))
                 g.FillRectangle(leftGrad, 0, 0, 520, Height);
 
-            // 3. Bottom-left PS5 Game Hub badge + clean thin title
-            DrawMiniPill(g, 52, 396, "PS5 UI");
-            DrawMiniPill(g, 118, 396, "SERIES X");
-            DrawMiniPill(g, 198, 396, "RTX 4050");
+            // 3. Bottom-left Game Hub badges + clean thin title
+            DrawMiniPill(g, 52, 396, "HYBRIDBUILD");
+            DrawMiniPill(g, 148, 396, (swSeriesS != null && swSeriesS.Checked) ? "SERIES S" : "SERIES X");
+            DrawMiniPill(g, 228, 396, hw != null ? hw.ShortGpuTag() : "DX12");
 
             using (var titleFont = new Font("Segoe UI Light", 34f))
             using (var sh = new SolidBrush(Color.FromArgb(160, 0, 0, 0)))
@@ -1054,7 +1102,7 @@ namespace GTA6VictoryLauncher
         {
             bool isDarner;
             string exe = FindEngineExe(out isDarner);
-            if (exe == null) { MessageBox.Show("Engine exe not found.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
+            if (exe == null) { MessageBox.Show("No engine found next to HybridBuild-Launcher.exe.\n\nPlace victory.exe (or a Larp folder) in the same folder as this launcher.", "Engine Not Found", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
             StopWarm();
 
             warmDone = 0;
@@ -1274,15 +1322,25 @@ namespace GTA6VictoryLauncher
                     }
                     catch { }
 
-                    string psArgs = "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(larpDir, "bin", "launch.ps1") + "\""
-                        + (swSeriesS.Checked ? " -SeriesS" : "");
-                    runningGame = Process.Start(new ProcessStartInfo
+                    string cmdFile = Path.Combine(larpDir, swSeriesS.Checked ? "series-s.cmd" : "series-x.cmd");
+                    if (File.Exists(cmdFile))
                     {
-                        FileName = "powershell.exe",
-                        Arguments = psArgs,
-                        WorkingDirectory = larpDir,
-                        UseShellExecute = false
-                    });
+                        runningGame = Process.Start(new ProcessStartInfo
+                        {
+                            FileName = cmdFile,
+                            WorkingDirectory = larpDir,
+                            UseShellExecute = true
+                        });
+                    }
+                    else
+                    {
+                        runningGame = Process.Start(new ProcessStartInfo
+                        {
+                            FileName = Path.Combine(larpDir, "bin", "larp.exe"),
+                            WorkingDirectory = larpDir,
+                            UseShellExecute = false
+                        });
+                    }
                     if (runningGame != null)
                     {
                         runningGame.EnableRaisingEvents = true;
@@ -1295,7 +1353,7 @@ namespace GTA6VictoryLauncher
 
             bool isDarner;
             string exe = FindEngineExe(out isDarner);
-            if (exe == null) { MessageBox.Show("Engine exe not found.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
+            if (exe == null) { MessageBox.Show("No engine found next to HybridBuild-Launcher.exe.\n\nPlace victory.exe (or a Larp folder) in the same folder as this launcher.", "Engine Not Found", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
 
             string pfx = isDarner ? "DARNER_" : "VICTORY_";
             var args = new List<string> { "play", "\"" + gameExePath + "\"" };
