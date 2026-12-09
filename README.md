@@ -24,6 +24,8 @@
   Eliminates redundant viewport, scissor, blend-factor, stencil-ref, and depth-bounds calls and removes per-call COM `QueryInterface`.
 - **Live Graphics Post-Processing (`compose.rs` + `graphics-mod.txt`)**
   Live-reloading bilateral `denoise`, CAS `sharpen`, `highlight_tame`, `shadow_lift`, `contrast`, `vibrance`, and `exposure`.
+- **HybridBuild Optimizer Addon (`addon/HybridBuild.asi`)**
+  Native C++ Kerosene Addon (API 1.1) adding an in-game **HybridBuild Optimizer** menu: real-time FPS Boost presets (traffic & crowd density scaling), 1-click nearby clutter cleanup, Crisp Noon / Golden Hour / Clear Neon Night lighting presets, timecycle filter cleanup, live FPS/speedometer telemetry, and instant repair/heal.
 
 ---
 
