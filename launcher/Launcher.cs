@@ -17,8 +17,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("HybridBuild Launcher")]
 [assembly: AssemblyDescription("Hardware-aware launcher for HybridBuild")]
 [assembly: AssemblyProduct("HybridBuild")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace GTA6VictoryLauncher
 {
@@ -659,7 +659,7 @@ namespace GTA6VictoryLauncher
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
             DoubleBuffered = true;
 
-            Text = "HybridBuild — Grand Theft Auto VI";
+            Text = "HybridBuild — Xbox Series Launcher";
             Size = new Size(1060, 596);
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
@@ -742,8 +742,8 @@ namespace GTA6VictoryLauncher
             using (var sh = new SolidBrush(Color.FromArgb(160, 0, 0, 0)))
             using (var fg = new SolidBrush(Color.White))
             {
-                g.DrawString("Grand Theft Auto VI", titleFont, sh, 50, 424);
-                g.DrawString("Grand Theft Auto VI", titleFont, fg, 48, 422);
+                g.DrawString("HybridBuild", titleFont, sh, 50, 424);
+                g.DrawString("HybridBuild", titleFont, fg, 48, 422);
             }
 
             if (!string.IsNullOrEmpty(statusText))
@@ -875,9 +875,11 @@ namespace GTA6VictoryLauncher
             btnWarm5k.Click += (s, e) => RunWarm("warm --jobs 4 --limit 5000", "Warming +5,000 shaders...");
             var btnWarmAll = new Ps5Pill { Text = "Warm ALL Shaders (Safe)", Location = new Point(24, 184), Size = new Size(364, 46), Radius = 23 };
             btnWarmAll.Click += (s, e) => RunWarm("warm --jobs 4", "Warming ALL shaders (safe 4 workers)...");
+            var btnNvHeap = new Ps5Pill { Text = "Fix NVIDIA 1024MB Shader Heap (Admin)", Location = new Point(24, 240), Size = new Size(364, 42), Radius = 21, Font = new Font("Segoe UI Semibold", 9.5f) };
+            btnNvHeap.Click += (s, e) => FixNvidiaShaderHeap();
 
             // Live PS5 Shader Progress Panel (flicker-free double-buffered bar)
-            warmProgressBox = new Panel { Location = new Point(24, 250), Size = new Size(364, 178), BackColor = Color.Transparent, Visible = true };
+            warmProgressBox = new Panel { Location = new Point(24, 294), Size = new Size(364, 146), BackColor = Color.Transparent, Visible = true };
             lblWarmCount = new Label
             {
                 Text = "Shader cache ready — click above to warm",
@@ -918,7 +920,7 @@ namespace GTA6VictoryLauncher
                 warmBar.Invalidate();
             };
 
-            sheetShaders.Controls.AddRange(new Control[] { btnWarmMission, btnWarm5k, btnWarmAll, warmProgressBox });
+            sheetShaders.Controls.AddRange(new Control[] { btnWarmMission, btnWarm5k, btnWarmAll, btnNvHeap, warmProgressBox });
 
             foreach (var sh in new[] { sheetFixes, sheetGraphics, sheetShaders })
             {
@@ -932,14 +934,56 @@ namespace GTA6VictoryLauncher
 
         private string FindLarpDir()
         {
+            string desktopLarp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Larp");
             string[] cands = {
                 Path.Combine(rootDir, "Larp"),
-                Path.Combine(Path.GetDirectoryName(rootDir) ?? rootDir, "Larp")
+                Path.Combine(Path.GetDirectoryName(rootDir) ?? rootDir, "Larp"),
+                desktopLarp
             };
             foreach (string d in cands)
-                if (File.Exists(Path.Combine(d, "bin", "larp.exe")) && File.Exists(Path.Combine(d, "bin", "launch.ps1")))
+                if (File.Exists(Path.Combine(d, "bin", "larp.exe")))
                     return d;
             return null;
+        }
+
+        private void EnsureHighPerfGpu(string exePath)
+        {
+            if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) return;
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences"))
+                {
+                    if (key != null) key.SetValue(exePath, "GpuPreference=2;", RegistryValueKind.String);
+                }
+            }
+            catch { }
+        }
+
+        private void FixNvidiaShaderHeap()
+        {
+            string larpDir = FindLarpDir();
+            if (larpDir == null)
+            {
+                MessageBox.Show("Larp folder not found. Place Larp next to HybridBuild-Launcher.exe or on your Desktop.", "Larp Not Found", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string larpExe = Path.Combine(larpDir, "bin", "larp.exe");
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = larpExe,
+                    Arguments = "nv-profile --mb 1024",
+                    WorkingDirectory = larpDir,
+                    UseShellExecute = true,
+                    Verb = "runas"
+                });
+                SetStatus("Applied 1024 MB NVIDIA shader heap");
+            }
+            catch (Exception ex)
+            {
+                SetStatus("Admin prompt cancelled: " + ex.Message);
+            }
         }
 
         private void ApplyHardwareDefaults()
@@ -1103,6 +1147,7 @@ namespace GTA6VictoryLauncher
             bool isDarner;
             string exe = FindEngineExe(out isDarner);
             if (exe == null) { MessageBox.Show("No engine found next to HybridBuild-Launcher.exe.\n\nPlace victory.exe (or a Larp folder) in the same folder as this launcher.", "Engine Not Found", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            EnsureHighPerfGpu(exe);
             StopWarm();
 
             warmDone = 0;
@@ -1250,8 +1295,28 @@ namespace GTA6VictoryLauncher
             {
                 updates["upscaler"] = isRtx ? "dlss" : "fsr";
                 updates["upscaler_mode"] = dlssMode;
-                updates["upscaler_sharpening"] = "off";
+                if (rgSharpen != null && rgSharpen.Value > 15)
+                {
+                    double sh = Math.Max(0.1, Math.Min(1.0, Math.Round(rgSharpen.Value / 10.0) / 10.0));
+                    updates["upscaler_sharpening"] = sh >= 0.99 ? "1" : sh.ToString("0.0", CultureInfo.InvariantCulture);
+                }
+                else
+                {
+                    updates["upscaler_sharpening"] = "off";
+                }
                 updates["manual_mip_bias"] = "-0.5";
+            }
+
+            if (rgExposure != null)
+            {
+                int diff = rgExposure.Value - 100;
+                if (Math.Abs(diff) <= 6) updates["exposure"] = "default";
+                else
+                {
+                    double ev = Math.Round((diff / 30.0) * 4.0) / 4.0;
+                    ev = Math.Max(-1.0, Math.Min(1.0, ev));
+                    updates["exposure"] = ev > 0 ? ("+" + ev.ToString("0.##", CultureInfo.InvariantCulture)) : ev.ToString("0.##", CultureInfo.InvariantCulture);
+                }
             }
 
             updates["motion_blur"] = "off";
@@ -1263,9 +1328,13 @@ namespace GTA6VictoryLauncher
             if (swFps.Checked)
             {
                 // Keep Series S/X native volumetrics & soft shadows intact to avoid grain;
-                // only upgrade sun RT shadows to medium (prevents blocky tiles) and set texture detail by VRAM tier.
+                // enable VRS + async compute + transfer queues + smooth streaming cap for higher, steadier FPS.
                 updates["texture_detail"] = tier <= 4 ? "1 level down" : "full";
                 updates["rt_directional_shadows"] = "medium";
+                updates["vrs_enabled"] = "on";
+                updates["async_compute_enabled"] = "on";
+                updates["transfer_queues_enabled"] = "on";
+                updates["max_tex_upgrades_per_frame"] = "5";
                 updates["volumetrics_quality"] = "default";
                 updates["volumetrics_lighting_quality"] = "default";
                 updates["volumetrics_raymarch_resolution_unclamped"] = "default";
@@ -1319,6 +1388,7 @@ namespace GTA6VictoryLauncher
                             File.WriteAllText(optPath, txt);
                         }
                         SyncLarpSettings(larpDir, tier);
+                        EnsureHighPerfGpu(Path.Combine(larpDir, "bin", "larp.exe"));
                     }
                     catch { }
 
@@ -1354,6 +1424,7 @@ namespace GTA6VictoryLauncher
             bool isDarner;
             string exe = FindEngineExe(out isDarner);
             if (exe == null) { MessageBox.Show("No engine found next to HybridBuild-Launcher.exe.\n\nPlace victory.exe (or a Larp folder) in the same folder as this launcher.", "Engine Not Found", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            EnsureHighPerfGpu(exe);
 
             string pfx = isDarner ? "DARNER_" : "VICTORY_";
             var args = new List<string> { "play", "\"" + gameExePath + "\"" };
