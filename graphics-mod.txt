@@ -1,0 +1,7 @@
+sharpen=0.12
+highlight_tame=0.85
+shadow_lift=0.10
+contrast=1.02
+vibrance=0.10
+exposure=1.00
+denoise=0.12
